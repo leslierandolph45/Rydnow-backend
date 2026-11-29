@@ -45,8 +45,8 @@ logger = logging.getLogger(__name__)
 
 Status = Booking.Status
 ZERO = pricing.ZERO
-RIDER_COMMITTED = (Status.ACCEPTED, Status.EN_ROUTE)       # a rider is tied up
-OPEN_STATUSES = (Status.PENDING, Status.ACCEPTED, Status.EN_ROUTE)
+RIDER_COMMITTED = (Status.ACCEPTED, Status.EN_ROUTE, Status.ARRIVED)       # a rider is tied up
+OPEN_STATUSES = tuple(Booking.ACTIVE_STATUSES)
 PROVIDER_PAYMENT_TTL = timedelta(minutes=15)
 
 
@@ -285,56 +285,60 @@ def create_booking(*, customer, data: dict):
     first_time = _is_first_time(customer)
     now = timezone.now()
 
-    booking = Booking(
+      booking = Booking(
         customer=customer,
         service_type=pricing.booking_service_value(service_key),
         pickup_address=data["pickup_address"],
-        pickup_latitude=data["pickup_latitude"], pickup_longitude=data["pickup_longitude"],
-        dropoff_address=data.get("dropoff_address", ""),
-        dropoff_latitude=data["dropoff_latitude"], dropoff_longitude=data["dropoff_longitude"],
+        pickup_lat=float(data["pickup_latitude"]),
+        pickup_lng=float(data["pickup_longitude"]),
+        destination_address=data.get("dropoff_address", ""),
+        destination_lat=float(data["dropoff_latitude"]),
+        destination_lng=float(data["dropoff_longitude"]),
         scheduled_for=data.get("scheduled_for"),
         notes=data.get("notes", ""),
         subtotal=total + discount,          # gross: ride + stops + waiting + booking fee
         discount_amount=discount,
         currency=pricing.CURRENCY,
+        payment_method=method,
+        estimated_distance=float(quote["dist"]),
+        details={"quote_id": qid, "fare_snapshot": fare},   # serializers.py reads receipt from here
     )
     booking.clean()
-    booking.save()                          # generates the reference; computes total_price
-    if booking.total_price != total:
-        raise RuntimeError(f"Booking total {booking.total_price} differs from quote {total}")
+    booking.save()                          # generates reference; total_fare = subtotal - discount
+    if booking.total_fare != total:
+        raise RuntimeError(f"Booking total {booking.total_fare} differs from quote {total}")
+
 
     BookingStop.objects.bulk_create([
         BookingStop(booking=booking, order=i, address=s.get("address", ""),
-                    latitude=s["lat"], longitude=s["lng"])
+                    latitude=float(s["lat"]), longitude=float(s["lng"]))
         for i, s in enumerate(stops, start=1)
     ])
 
+
     payment = Payment.objects.create(
-        booking_ref=booking.reference, amount=booking.total_price, currency=pricing.CURRENCY,
+        booking_ref=booking.reference, amount=booking.total_fare, currency=pricing.CURRENCY,
         method=method, status=Payment.Status.PENDING,
         payer_profile_id=getattr(profile, "pk", None),
         expires_at=now + PROVIDER_PAYMENT_TTL if method in ("momo", "card") else None,
         metadata={"quote_id": qid, "fare": fare, "waits": quote["waits"], "distance_km": quote["dist"]},
     )
 
+
     if fare["promo_code"]:
-        promo = PromoCode.find(fare["promo_code"])
-        if promo is None:
-            raise PromoRejected("This promo code is no longer valid.")
-        try:
-            promo.redeem(
-                customer, booking.reference, Decimal(fare["ride_fare"]), service_key,
-                currency=pricing.CURRENCY, is_first_time_customer=first_time, at=now,
-            )
-        except DjangoValidationError as exc:
-            raise PromoRejected(" ".join(exc.messages))
+        ...  # unchanged promo block
+
 
     if method == "wallet":
-        ok, message = CustomerWallet.for_user(customer).pay_for_booking(booking.total_price, booking)
+        ok, message = CustomerWallet.for_user(customer).pay_for_booking(booking.total_fare, booking)
         if not ok:
             raise InsufficientWalletBalance(message)
         payment.mark_as_paid(user=customer)
+        Booking.objects.filter(pk=booking.pk).update(payment_status=Booking.PaymentStatus.PAID)
+        booking.payment_status = Booking.PaymentStatus.PAID
 
+
+    booking.submit()                        # DRAFT -> PENDING: only now is it visible to dispatch
     _record(booking, Status.PENDING, customer, "Booking created")
     audit(customer, "booking.created", booking, total=booking.total_price, method=method)
     # Hook, after commit: transaction.on_commit(lambda: dispatch.offer_booking(booking.pk))

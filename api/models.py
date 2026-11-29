@@ -461,8 +461,8 @@ class BookingStatus(models.TextChoices):
     CANCELLED = "cancelled", "Cancelled"
 
 
-ACTIVE_BOOKING_STATUSES = ("accepted", "arrived", "in_progress")   # a rider is committed
-TERMINAL_BOOKING_STATUSES = ("completed", "cancelled")
+ACTIVE_BOOKING_STATUSES = ("accepted", "en-route" "arrived", )   # a rider is committed
+TERMINAL_BOOKING_STATUSES = ("completed", "cancelled", "failed")
 # Releasing a rider (accepted/arrived -> pending) is NOT here on purpose: it only happens through
 # Booking.release_rider(), so a rider cannot PATCH a job back into the pool.
 STATUS_TRANSITIONS = {
@@ -1083,7 +1083,7 @@ class RiderProfileQuerySet(models.QuerySet):
               .filter(is_online=True, current_lat__isnull=False, current_lng__isnull=False,
                       location_updated_at__gte=now - timedelta(seconds=max_location_age_seconds))
               .filter(Q(license_expiry_date__isnull=True) | Q(license_expiry_date__gte=timezone.localdate()))
-              .exclude(pk__in=Booking.objects.filter(status__in=ACTIVE_BOOKING_STATUSES, rider__isnull=False)
+              .exclude(user_id__in=Booking.objects.filter(status__in=ACTIVE_BOOKING_STATUSES, rider__isnull=False)
                        .values("rider_id")))
         if require_deposit:
             qs = qs.filter(wallet__balance__gte=SystemConfig.get_decimal("MIN_RIDER_BOOKING_BALANCE", "50.00"))
